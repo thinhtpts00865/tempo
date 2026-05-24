@@ -1,0 +1,132 @@
+name: Pull Request
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+jobs:
+  wait-for-branch-ci:
+    runs-on: ubuntu-latest
+
+    outputs:
+      branch_sha: ${{ steps.branch.outputs.sha }}
+
+    steps:
+      - name: Get branch SHA
+        id: branch
+        run: |
+          echo "sha=${{ github.event.pull_request.head.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Wait for Branch CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "Polling Branch CI status for SHA: $SHA"
+          
+          MAX_ATTEMPTS=30
+          SLEEP_SECONDS=10
+          
+          attempt=1
+          
+          while [ $attempt -le $MAX_ATTEMPTS ]
+          do
+            echo ""
+            echo "Attempt $attempt/$MAX_ATTEMPTS"
+          
+            RESPONSE=$(gh api \
+              repos/$REPO/commits/$SHA/check-runs)
+          
+            echo "$RESPONSE" > response.json
+          
+            STATUS=$(jq -r '
+              .check_runs[]
+              | select(.name == "validate-and-build")
+              | .status
+            ' response.json | head -n1)
+          
+            CONCLUSION=$(jq -r '
+              .check_runs[]
+              | select(.name == "validate-and-build")
+              | .conclusion
+            ' response.json | head -n1)
+          
+            echo "Status: $STATUS"
+            echo "Conclusion: $CONCLUSION"
+          
+            if [ "$STATUS" = "completed" ]; then
+          
+              if [ "$CONCLUSION" = "success" ]; then
+                echo "✅ Branch CI succeeded"
+                exit 0
+              fi
+          
+              echo "❌ Branch CI failed"
+              exit 1
+            fi
+          
+            echo "⏳ Branch CI still running..."
+            sleep $SLEEP_SECONDS
+          
+            attempt=$((attempt+1))
+          done
+          
+          echo "❌ Timeout waiting for Branch CI"
+          exit 1
+
+  pr-validation:
+    needs: wait-for-branch-ci
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate PR title
+        run: |
+          PR_TITLE="${{ github.event.pull_request.title }}"
+
+          echo "PR title: $PR_TITLE"
+
+          if [[ ! "$PR_TITLE" =~ ^\[[A-Za-z0-9]+\] ]]; then
+            echo "❌ Invalid PR title format."
+            echo "Expected to start with:"
+            echo "  [TwW5igrB]"
+            exit 1
+          fi
+
+  trello-link:
+    needs: wait-for-branch-ci
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Extract Trello short link
+        id: extract
+        run: |
+          BRANCH_NAME="${{ github.event.pull_request.head.ref }}"
+
+          echo "Branch: $BRANCH_NAME"
+
+          SHORT_LINK=$(echo "$BRANCH_NAME" | sed -E 's#task/([A-Za-z0-9]+).*#\1#')
+
+          echo "short_link=$SHORT_LINK" >> $GITHUB_OUTPUT
+
+          echo "Detected Trello short link: $SHORT_LINK"
+
+      - name: Attach PR to Trello card
+        run: |
+          PR_URL="${{ github.event.pull_request.html_url }}"
+
+          SHORT_LINK="${{ steps.extract.outputs.short_link }}"
+
+          echo "Attaching PR: $PR_URL"
+          echo "Card short link: $SHORT_LINK"
+
+          curl --fail --request POST \
+            --url "https://api.trello.com/1/cards/${SHORT_LINK}/attachments" \
+            --data-urlencode "url=$PR_URL" \
+            --data "key=${{ secrets.TRELLO_API_KEY }}" \
+            --data "token=${{ secrets.TRELLO_API_TOKEN }}"
+
+          echo "✅ Successfully attached PR to Trello card"
